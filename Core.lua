@@ -51,7 +51,7 @@ function MBT:DeferIfInCombat(fn)
 end
 
 -- =====================================================================
--- Tier-key (T1/T2/T7/T8/T9/T10/Testing) registry — used by Zones
+-- Server-phase key (T1-T7/T10/Testing) registry — used by Zones
 -- =====================================================================
 MBT.zonesSections = {}     -- [tierKey] = tZonesData (raw, English keys)
 MBT.classData = {}         -- [classID]  = tAuraData
@@ -270,7 +270,7 @@ MBT.defaults = {
 
         -- Per-tier NPC blacklist (each is a flat table of "bOptionName" -> bool).
         tNPCBlackList = {
-            tTesting = {}, tT1 = {}, tT2 = {}, tT3 = {}, tT4 = {}, tT5 = {}, tT6 = {},
+            tTesting = {}, tT1 = {}, tT2 = {}, tT3 = {}, tT4 = {}, tT5 = {}, tT6 = {}, tT7 = {},
         },
 
         tDebug = {
