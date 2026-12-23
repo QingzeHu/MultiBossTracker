@@ -10,7 +10,7 @@
 -- 匹配 btn.targetName 找到对应 boss 框，开始/结束/取消视觉条。
 local addonName, MBT = ...
 
-local pendingTargetName = nil   -- 最近一次 SENT 的目标名（本地化字符串）
+local pendingTargetName, pendingCastGUID   -- 最近一次 SENT 的目标名（本地化字符串）
 local activeBtn = nil           -- 当前正在显示 cast 进度的框体
 local activeCastGUID = nil      -- 当前正在显示的那次 cast 的 GUID
                                 -- 用来过滤"读条过程中乱按其他技能"产生的 FAILED 事件 ——
@@ -19,18 +19,28 @@ local activeCastGUID = nil      -- 当前正在显示的那次 cast 的 GUID
 -- 按本地化名字找当前可见的 boss 框
 local function findFrameByName(name)
     if not name or name == "" then return nil end
-    for _, btn in pairs(MBT.BossFrames or {}) do
-        if btn:IsShown() and btn.targetName == name then
-            return btn
+    local target, match = UnitGUID("target")
+    for _, fid in ipairs(MBT.FRAME_IDS) do
+        local btn = MBT.BossFrames[fid]
+        if btn:IsShown() and not btn.dead and (btn.realName == name or btn.targetName == name) then
+            if target and btn.guid == target then return btn end
+            if not match or (not match.guid and btn.guid) then match = btn end
         end
     end
-    return nil
+    return match
+end
+
+-- 点击施法宏可能已恢复之前的目标。引导条与玩家施法条都使用 SENT 中的目标。
+function MBT.SentCastFrame(castGUID)
+    if castGUID and pendingCastGUID and castGUID ~= pendingCastGUID then return nil end
+    return findFrameByName(pendingTargetName)
 end
 
 local function startCastVisual(btn, duration)
     if not btn or not btn.playerCast then return end
     duration = math.max(duration or 0.001, 0.001)
     local pc = btn.playerCast
+    pc.flash = nil
     pc:SetMinMaxValues(0, duration)
     pc:SetValue(0)
     pc.startTime = GetTime()
@@ -67,12 +77,18 @@ end
 
 local function stopCastVisual(btn)
     if not btn or not btn.playerCast then return end
+    btn.playerCast.flash = nil
     btn.playerCast:Hide()
     btn.playerCast:SetScript("OnUpdate", nil)
     if MBT.UpdateBossCastTextPosition then MBT.UpdateBossCastTextPosition(btn) end
 end
 
--- 瞬发法术（SENT 之后没有 START，直接 SUCCEEDED）：闪一下表示"刚 dot 了这只 boss"
+function MBT.StopPlayerCast(btn)
+    stopCastVisual(btn)
+    if activeBtn == btn then activeBtn, activeCastGUID = nil, nil end
+end
+
+-- 瞬发技能短暂闪烁，到点只收掉本次闪烁。
 local function flashCastVisual(btn)
     if not btn or not btn.playerCast then return end
     local pc = btn.playerCast
@@ -82,8 +98,10 @@ local function flashCastVisual(btn)
     pc:Show()
     pc:SetScript("OnUpdate", nil)
     if MBT.UpdateBossCastTextPosition then MBT.UpdateBossCastTextPosition(btn) end
+    local flash = {}
+    pc.flash = flash
     C_Timer.After(0.25, function()
-        if pc:IsShown() then
+        if pc.flash == flash and pc:IsShown() then
             pc:Hide()
             if MBT.UpdateBossCastTextPosition then MBT.UpdateBossCastTextPosition(btn) end
         end
@@ -102,20 +120,17 @@ f:RegisterEvent("UNIT_SPELLCAST_CHANNEL_STOP")
 
 f:SetScript("OnEvent", function(_, event, unit, arg2, arg3)
     if unit ~= "player" then return end
-    -- 用户关闭就完全不处理（哪怕事件来了也不画）
-    if not (MBT.db and MBT.db.profile and MBT.db.profile.bShowPlayerCast) then return end
-
     if event == "UNIT_SPELLCAST_SENT" then
-        -- SENT 的 arg 排列特殊：arg2=targetName, arg3=castGUID, arg4=spellID
-        pendingTargetName = arg2
+        pendingTargetName, pendingCastGUID = arg2, arg3
         return
     end
+    if not (MBT.db and MBT.db.profile and MBT.db.profile.bShowPlayerCast) then return end
 
     -- 其他所有 UNIT_SPELLCAST_* 事件的 arg 排列都是：unit, castGUID, spellID
     local castGUID = arg2
 
     if event == "UNIT_SPELLCAST_START" then
-        local btn = findFrameByName(pendingTargetName)
+        local btn = MBT.SentCastFrame(castGUID)
         if btn then
             local _, _, _, startMS, endMS = UnitCastingInfo("player")
             local duration = (endMS and startMS) and (endMS - startMS) / 1000 or 1.5
@@ -125,7 +140,7 @@ f:SetScript("OnEvent", function(_, event, unit, arg2, arg3)
             activeCastGUID = castGUID
         end
     elseif event == "UNIT_SPELLCAST_CHANNEL_START" then
-        local btn = findFrameByName(pendingTargetName)
+        local btn = MBT.SentCastFrame(castGUID)
         if btn then
             local _, _, _, startMS, endMS = UnitChannelInfo("player")
             local duration = (endMS and startMS) and (endMS - startMS) / 1000 or 1.5
@@ -154,7 +169,7 @@ f:SetScript("OnEvent", function(_, event, unit, arg2, arg3)
             pendingTargetName = nil
         elseif not activeBtn then
             -- 瞬发：SENT 后没 START，直接 SUCCEEDED —— 闪一下表示"刚落到这只 boss 上"
-            local btn = findFrameByName(pendingTargetName)
+            local btn = MBT.SentCastFrame(castGUID)
             if btn then flashCastVisual(btn) end
             pendingTargetName = nil
         end

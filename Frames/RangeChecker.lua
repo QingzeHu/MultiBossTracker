@@ -30,21 +30,6 @@ local function setBossStatus(btn, kind)
 end
 
 -- ---------------------------------------------------------------------
--- 共用：根据 boss 名字查可用的 unit token
--- ---------------------------------------------------------------------
-local UNIT_TOKENS = { "target", "focus", "mouseover" }
-for i = 1, 5 do UNIT_TOKENS[#UNIT_TOKENS + 1] = "boss" .. i end
-for i = 1, 30 do UNIT_TOKENS[#UNIT_TOKENS + 1] = "nameplate" .. i end
-
-local function findUnitByName(name)
-    if not name or name == "" then return nil end
-    for _, unit in ipairs(UNIT_TOKENS) do
-        if UnitExists(unit) and UnitName(unit) == name then return unit end
-    end
-    return nil
-end
-
--- ---------------------------------------------------------------------
 -- 距离不足扫描：每 0.2s 跑一遍所有可见 boss 框
 -- 跳过当前正在 facing 闪烁的框（不抢占）
 -- ---------------------------------------------------------------------
@@ -52,11 +37,11 @@ local rangeFrame = CreateFrame("Frame")
 local rangeAccum = 0
 
 local function evaluateRange(btn, spellName)
-    if not btn:IsShown() or not btn.targetName then
+    if not btn:IsShown() or not btn.npcID or btn.awaiting or btn.dead then
         setBossStatus(btn, nil)
         return
     end
-    local unit = findUnitByName(btn.targetName)
+    local unit = MBT:FindUnitByNPCID(btn.npcID)
     if not unit or not UnitCanAttack("player", unit) then
         setBossStatus(btn, nil)
         return

@@ -1,4 +1,4 @@
--- Layout: top-level container that holds the 5 boss frames, handles dragging, and wires
+-- Layout: top-level container that holds the boss frames, handles dragging, and wires
 -- the dispatched events into per-frame UI updates.
 local addonName, MBT = ...
 
@@ -45,6 +45,7 @@ container:SetMovable(true)
 container:SetClampedToScreen(true)
 
 local function ApplyAnchor()
+    if InCombatLockdown() then MBT:DeferIfInCombat(ApplyAnchor); return end
     container:ClearAllPoints()
     local a = MBT.db.profile.anchor
     -- 存储的偏移是 UIParent 坐标系（与 scale 无关）。SetPoint 的偏移按 container 自身 effective scale 解读，
@@ -58,6 +59,7 @@ MBT.ApplyAnchor = ApplyAnchor
 -- 整体缩放：对最外层 container 调 SetScale → DoT/HP/头像/字体/间距全部等比缩放（一处搞定，不动布局数学）。
 -- 缩放后必须重跑 ApplyAnchor：存储锚点是 UIParent 坐标，ApplyAnchor 会按新 scale 换算，保持框体中心不动。
 local function ApplyScale()
+    if InCombatLockdown() then MBT:DeferIfInCombat(ApplyScale); return end
     local s = MBT.db.profile.fScale or 1
     if s < 0.3 then s = 0.3 end
     if s > 3   then s = 3   end
@@ -99,9 +101,10 @@ dragBar:RegisterForDrag("LeftButton")
 dragBar:SetScript("OnEnter", function() hoverHL:Show() end)
 dragBar:SetScript("OnLeave", function() hoverHL:Hide() end)
 dragBar:SetScript("OnDragStart", function()
-    if not MBT.db.profile.bLocked then container:StartMoving() end
+    if not InCombatLockdown() and not MBT.db.profile.bLocked then container:StartMoving() end
 end)
 dragBar:SetScript("OnDragStop", function()
+    if InCombatLockdown() then return end
     container:StopMovingOrSizing()
     local cx, cy = container:GetCenter()
     local px, py = UIParent:GetCenter()
@@ -143,7 +146,7 @@ MBT.SetLocked = SetLocked
 
 MBT.containerFrame = container
 
--- Build the 5 boss frames inside the container, vertically.
+-- Build the boss frames inside the container, vertically.
 for i, fid in ipairs(FRAME_IDS) do
     local btn = MBT.CreateBossFrame(fid, container)
     btn:ClearAllPoints()
@@ -185,6 +188,7 @@ MBT.ReanchorRows = ReanchorRows
 
 -- 把容器收缩到刚好包住所有框体（不留尾部空白）
 local function ResizeContainer()
+    if InCombatLockdown() then MBT:DeferIfInCombat(ResizeContainer); return end
     local rowH = getRowHeight()
     local rowGap = getRowGap()
     -- 高度按"可见框数"算，但保留 5 行基准：
@@ -208,7 +212,7 @@ local function ResizeContainer()
 end
 MBT.ResizeContainer = ResizeContainer
 
--- Apply compact mode to all 5 frames + reanchor.
+-- Apply compact mode to all frames + reanchor.
 -- ApplyCompactMode 会 btn:SetSize，战斗中无法执行 —— 排队等出战
 local function ApplyCompactToAll()
     if InCombatLockdown() then MBT:DeferIfInCombat(ApplyCompactToAll); return end
@@ -246,13 +250,14 @@ MBT:RegisterMDFEvent("MultiBossTracker_ChangeZone", function(_, zoneName, tZoneD
     -- 拖动条跟随区域显隐：进入有数据的区域才显示（且未锁定），离开就跟框体一起隐藏
     UpdateDragBarVisibility()
     if not tZoneData then
-        for _, fid in ipairs(FRAME_IDS) do MBT.BossFrames[fid]:Hide() end
+        for _, fid in ipairs(FRAME_IDS) do MBT.ApplyZoneSlot(MBT.BossFrames[fid], nil) end
         ResizeContainer()
         return
     end
     for _, fid in ipairs(FRAME_IDS) do
         MBT.ApplyZoneSlot(MBT.BossFrames[fid], tZoneData[fid])
     end
+    MBT:FireEvent("MultiBossTracker_RowsReady")
     ReanchorRows()
     -- 可见框数可能随编码（尤其阵营冠军动态阵容）变化 —— 重算容器高度
     ResizeContainer()
@@ -260,23 +265,32 @@ MBT:RegisterMDFEvent("MultiBossTracker_ChangeZone", function(_, zoneName, tZoneD
     MBT:FireEvent("MultiBossTracker_RefreshClickCast", tZoneData)
 end)
 
-MBT:RegisterMDFEvent("MultiBossTracker_UpdateHealth", function(_, npcID, unit)
+local function byNPC(npcID)
     for _, fid in ipairs(FRAME_IDS) do
         local btn = MBT.BossFrames[fid]
-        if btn:IsShown() and btn.npcID == npcID then
-            MBT.UpdateHealthFromUnit(btn, unit)
-        end
+        if btn.npcID == npcID and btn:IsShown() then return btn end
     end
-end)
+end
 
--- 单位死亡：把对应 NPCID 的所有可见框体清干净（团标 / 印记层数 / DoT / 血条）
-MBT:RegisterMDFEvent("MultiBossTracker_UnitDied", function(_, npcID)
-    for _, fid in ipairs(FRAME_IDS) do
-        local btn = MBT.BossFrames[fid]
-        if btn and btn:IsShown() and btn.npcID == npcID then
-            MBT.ClearBossCombat(btn)
-        end
-    end
+MBT:RegisterMDFEvent("MultiBossTracker_GUIDChanged", function(_, npcID, oldGUID, guid)
+    local btn = byNPC(npcID)
+    if btn then MBT.SetFrameGUID(btn, guid) end
+end)
+MBT:RegisterMDFEvent("MultiBossTracker_UnitSeen", function(_, npcID, unit, guid)
+    local btn = byNPC(npcID)
+    if btn then MBT.FrameUnitSeen(btn, unit, guid) end
+end)
+MBT:RegisterMDFEvent("MultiBossTracker_UnitLost", function(_, npcID, guid)
+    local btn = byNPC(npcID)
+    if btn then MBT.FrameUnitLost(btn, guid) end
+end)
+MBT:RegisterMDFEvent("MultiBossTracker_UpdateHealth", function(_, npcID, unit)
+    local btn = byNPC(npcID)
+    if btn then MBT.UpdateHealthFromUnit(btn, unit) end
+end)
+MBT:RegisterMDFEvent("MultiBossTracker_UnitDied", function(_, npcID, guid)
+    local btn = byNPC(npcID)
+    if btn and (not guid or guid == btn.guid) then MBT.ClearBossCombat(btn) end
 end)
 
 MBT:RegisterMDFEvent("MultiBossTracker_DoTUpdate", function(_, sub, frameID, pkg)
@@ -284,8 +298,6 @@ MBT:RegisterMDFEvent("MultiBossTracker_DoTUpdate", function(_, sub, frameID, pkg
     if not btn or not btn:IsShown() then return end
     if sub == "Add"     then MBT.ApplyDotAdd(btn, pkg)
     elseif sub == "Remove"  then MBT.ApplyDotRemove(btn, pkg)
-    elseif sub == "Refresh" then MBT.ApplyDotRefresh(btn, pkg)
-    elseif sub == "Stack"   then MBT.ApplyDotStack(btn, pkg)
     end
 end)
 
@@ -307,24 +319,6 @@ end)
 MBT:RegisterMDFEvent("MultiBossTracker_LockChanged", function(_, locked) SetLocked(locked) end)
 MBT:RegisterMDFEvent("MultiBossTracker_AnchorReset", function() ApplyAnchor() end)
 
--- Light HP smoothing — re-poll the focused/primary unit on UNIT_HEALTH for whichever boss is targeted.
-local hpFrame = CreateFrame("Frame")
-hpFrame:RegisterEvent("UNIT_HEALTH")
-hpFrame:RegisterEvent("UNIT_HEALTH_FREQUENT")
-hpFrame:SetScript("OnEvent", function(_, _, unit)
-    if not unit then return end
-    local guid = UnitGUID(unit)
-    if not guid then return end
-    local npcID = select(6, strsplit("-", guid))
-    if not npcID then return end
-    for _, fid in ipairs(FRAME_IDS) do
-        local btn = MBT.BossFrames[fid]
-        if btn:IsShown() and btn.npcID == npcID then
-            MBT.UpdateHealthFromUnit(btn, unit)
-        end
-    end
-end)
-
 -- 玩家切换 target 时刷新高亮（哪个框体对应当前 target，亮血条 + 左竖条）
 local targetFrame = CreateFrame("Frame")
 targetFrame:RegisterEvent("PLAYER_TARGET_CHANGED")
@@ -345,6 +339,7 @@ local function refreshForSpecChange()
         local btn = MBT.BossFrames[fid]
         if btn and MBT.ClearDots then MBT.ClearDots(btn) end
     end
+    MBT:FireEvent("MultiBossTracker_ResetDots")
     -- ApplyCompactToAll → applyStandard/Compact → pipRow Show/Hide + UpdatePipsForBoss
     ApplyCompactToAll()
 end

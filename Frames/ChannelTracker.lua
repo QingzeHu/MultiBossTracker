@@ -4,7 +4,7 @@
 -- 数据流：
 --   UNIT_SPELLCAST_CHANNEL_START(player, ..., spellID)
 --     → 如果 spellID 匹配 tChannelBar.iSpellID
---     → 在玩家当前 target 对应的 boss 框上启动 channelRow
+--     → 优先在 SENT 的施法目标上启动 channelRow
 --   COMBAT_LOG_EVENT_UNFILTERED SPELL_PERIODIC_DAMAGE
 --     → 如果 spell 是 Drain Soul + sourceGUID = player
 --     → 在 destGUID 对应的 boss 框右端闪一下伤害数字
@@ -22,20 +22,9 @@ local function getHauntCastTime(refSpellID)
     return 1.5
 end
 
-local function getHauntRemainingOnTarget(hauntSpellID)
-    if not hauntSpellID then return nil end
-    local hauntName = GetSpellInfo(hauntSpellID)
-    if not hauntName or not UnitExists("target") then return nil end
-    -- 按 index 迭代 target 上的 debuff（这是 DotDispatcher 已验证能用的模式，
-    -- 比 UnitDebuff(unit, name, rank, "PLAYER") 的 filter form 在本服上更可靠）
-    for i = 1, 40 do
-        local name, _, _, _, _, expirationTime, caster = UnitDebuff("target", i)
-        if not name then break end
-        if name == hauntName and caster == "player" and expirationTime and expirationTime > 0 then
-            return expirationTime - GetTime()
-        end
-    end
-    return nil
+local function getHauntRemaining(unit, hauntSpellID)
+    local aura = MBT.ReadPlayerAura(unit, hauntSpellID, true)
+    return aura and (aura.expirationTime - GetTime())
 end
 
 local function getLatencySec()
@@ -48,16 +37,16 @@ end
 --   → LibRangeCheck-2.0 共享实例（WA / 其它插件注册的）→ 都没有时回退到 cfg 的固定估算。
 -- 注意：这依赖环境里装了 WeakAuras（或任何带 LibRangeCheck 的插件）。没有时自动退回固定值。
 local rangeLib
-local function getTargetRange(fallback)
+local function getTargetRange(unit, fallback)
     if WeakAuras and WeakAuras.GetRange then
-        local ok, _, maxRange = pcall(WeakAuras.GetRange, "target")
+        local ok, _, maxRange = pcall(WeakAuras.GetRange, unit)
         if ok and maxRange then return maxRange end
     end
     if not rangeLib and LibStub then
         rangeLib = LibStub("LibRangeCheck-2.0", true)
     end
     if rangeLib then
-        local ok, _, maxRange = pcall(rangeLib.GetRange, rangeLib, "target")
+        local ok, _, maxRange = pcall(rangeLib.GetRange, rangeLib, unit)
         if ok and maxRange then return maxRange end
     end
     return fallback
@@ -130,12 +119,14 @@ local function updateDeltaLabel(cr, cfg)
 end
 
 -- 算出 Haunt 续断点的"在条上的相对时间位置"（0 < v < dsChannel）。无 Haunt 或位置无效返回 nil
-local function computeHauntBreakValue(cfg, dsChannel, dsStartTime)
-    local hauntRem = getHauntRemainingOnTarget(cfg.iHauntSpellID)
+local function computeHauntBreakValue(btn, cfg, dsChannel, dsStartTime)
+    local unit = MBT:FindUnitByNPCID(btn.npcID)
+    if not unit or (btn.guid and UnitGUID(unit) ~= btn.guid) then return end
+    local hauntRem = getHauntRemaining(unit, cfg.iHauntSpellID)
     if not hauntRem then return nil end
     local dsSinceCast = GetTime() - dsStartTime
     local castTime = getHauntCastTime(cfg.iHasteRefSpell)
-    local travelTime = 0.058 * getTargetRange(cfg.fRangeEstimate or 30)
+    local travelTime = 0.058 * getTargetRange(unit, cfg.fRangeEstimate or 30)
     local latency = getLatencySec()
     local hauntTime = castTime + travelTime + latency
     local relativeTick = dsChannel - dsSinceCast - hauntRem + hauntTime
@@ -149,7 +140,8 @@ local function findBossFrameForGUID(guid)
     local npcID = select(6, strsplit("-", guid))
     if not npcID then return nil end
     for _, btn in pairs(MBT.BossFrames or {}) do
-        if btn.npcID == npcID and btn:IsShown() then return btn end
+        if btn.npcID == npcID and btn:IsShown() and not btn.dead
+            and (not btn.guid or btn.guid == guid) then return btn end
     end
     return nil
 end
@@ -157,7 +149,7 @@ end
 -- ---------------------------------------------------------------------
 -- 启动 / 停止引导
 -- ---------------------------------------------------------------------
-local function startChannel(btn, cfg)
+local function startChannel(btn, cfg, castGUID)
     local cr = btn.channelRow
     if not cr then return end
     local _, _, _, startMS, endMS = UnitChannelInfo("player")
@@ -166,6 +158,7 @@ local function startChannel(btn, cfg)
     cr.endTime   = endMS / 1000
     cr.duration  = cr.endTime - cr.startTime
     cr.cfg       = cfg
+    cr.castGUID  = castGUID
     cr.bar:SetMinMaxValues(0, cr.duration)
     cr.bar:SetValue(cr.duration)
     cr.dmgText:SetText("")
@@ -193,10 +186,13 @@ local function stopChannel(btn)
     cr.startTime = nil
     cr.endTime   = nil
     cr.cfg       = nil
+    cr.castGUID, cr.dmgFadeAt = nil, nil
     cr.dmgText:SetText("")
     cr.hauntTick:Hide()
     cr:Hide()
 end
+
+MBT.StopChannel = stopChannel
 
 local function stopAllChannels()
     for _, btn in pairs(MBT.BossFrames or {}) do stopChannel(btn) end
@@ -227,13 +223,9 @@ f:SetScript("OnEvent", function(_, event, ...)
         return
     end
 
-    local unit = ...
+    if event == "PLAYER_REGEN_ENABLED" then stopAllChannels(); return end
+    local unit, castGUID = ...
     if unit ~= "player" then return end
-
-    if event == "PLAYER_REGEN_ENABLED" then
-        stopAllChannels()
-        return
-    end
 
     local cfg = MBT.GetChannelConfig and MBT.GetChannelConfig()
     if not cfg then return end
@@ -243,12 +235,17 @@ f:SetScript("OnEvent", function(_, event, ...)
         local name = UnitChannelInfo("player")
         local cfgName = GetSpellInfo(cfg.iSpellID)
         if not name or name ~= cfgName then return end
-        local btn = findBossFrameForGUID(UnitGUID("target"))
-        if btn then startChannel(btn, cfg) end
-    elseif event == "UNIT_SPELLCAST_CHANNEL_UPDATE" then
-        for _, btn in pairs(MBT.BossFrames or {}) do refreshChannel(btn) end
-    elseif event == "UNIT_SPELLCAST_CHANNEL_STOP" then
+        local btn = MBT.SentCastFrame(castGUID) or findBossFrameForGUID(UnitGUID("target"))
         stopAllChannels()
+        if btn then startChannel(btn, cfg, castGUID) end
+    else
+        for _, btn in pairs(MBT.BossFrames or {}) do
+            local cr = btn.channelRow
+            if cr and cr.startTime and (not cr.castGUID or not castGUID or cr.castGUID == castGUID) then
+                if event == "UNIT_SPELLCAST_CHANNEL_UPDATE" then refreshChannel(btn)
+                elseif event == "UNIT_SPELLCAST_CHANNEL_STOP" then stopChannel(btn) end
+            end
+        end
     end
 end)
 
@@ -279,7 +276,7 @@ f:SetScript("OnUpdate", function(_, elapsed)
                         -- Label：snapshot DPS delta → 文字显示 ▲ N / ▼ N / 默认 spell 名
                         updateDeltaLabel(cr, cr.cfg)
                         -- Haunt 续断标记：算出该断的位置，画红线
-                        local v = computeHauntBreakValue(cr.cfg, cr.duration, cr.startTime)
+                        local v = computeHauntBreakValue(btn, cr.cfg, cr.duration, cr.startTime)
                         if v then
                             local barW = cr.bar:GetWidth()
                             if barW > 0 then

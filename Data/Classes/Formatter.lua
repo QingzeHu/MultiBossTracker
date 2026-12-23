@@ -1,55 +1,24 @@
 -- Class Data Formatter
 -- Picks the right class table for the player, attaches config-based bindings/blacklist/order,
--- runs the (stubbed) talent/glyph pass, and re-broadcasts as MultiBossTracker_ClassData_Formatted.
+-- computes fallback durations, and re-broadcasts as MultiBossTracker_ClassData_Formatted.
 local addonName, MBT = ...
 
-local function CheckForGlyph(iGlyphID)
-    -- WoW MoP Classic 5.5 reworked the glyph API. Returning false here means duration extension
-    -- glyphs and refresh-glyph triggers are simply skipped — DoT tracking still works on base
-    -- durations, just without the bonus seconds. Patch this when adding MoP glyph detection.
-    return false
-end
-
-local function HandleRefreshTalents(tSpell)
-    if tSpell.tRefreshAura then
-        if tSpell.tRefreshAura.tRefreshTalent then
-            -- WotLK GetTalentInfo(row, index) is gone in MoP. Defaulting to true so refresh-on-cast
-            -- behaviour is permissive: assume the talent is taken if the user dotted with this spell.
-            tSpell.tRefreshAura.bEnabled = true
-        elseif tSpell.tRefreshAura.tRefreshGlyph then
-            tSpell.tRefreshAura.bEnabled = CheckForGlyph(tSpell.tRefreshAura.tRefreshGlyph.iGlyphID)
-        else
-            tSpell.tRefreshAura.bEnabled = true
-        end
-    end
-end
-
-local function HandleIncreaseDurationGlyphs(tSpell)
-    if tSpell.tIncreaseDurationAura then
-        if tSpell.tIncreaseDurationAura.iGlyphID then
-            tSpell.tIncreaseDurationAura.bEnabled = CheckForGlyph(tSpell.tIncreaseDurationAura.iGlyphID)
-        end
-    end
-end
-
 local function CheckForSet(tSetData)
+    local equipped = IsEquippedItem or (C_Item and C_Item.IsEquippedItem)
+    if not equipped then return false end
     local iEquipped = 0
     for _, v in ipairs(tSetData.tItems) do
-        if IsEquippedItem(v) then
+        if equipped(v) then
             iEquipped = iEquipped + 1
         end
     end
     return (iEquipped >= tSetData.iItemCount)
 end
 
-local function CalculateDurationFromTalents(tAuraTable)
+-- 天赋、雕文和时光服专属改动以实际光环为准。没有可靠读取接口时，估算仅纳入已确认的套装加成。
+-- tRefreshAura 只用于提示派发器核对光环，不再假定已点天赋或装备雕文。
+local function FallbackDuration(tAuraTable)
     local iFinalDuration = tAuraTable.iDuration
-    -- WotLK talent point lookup omitted (API differs in MoP). Glyph + set bonus paths still work.
-    if tAuraTable.tGlyphDuration ~= nil then
-        if CheckForGlyph(tAuraTable.tGlyphDuration.iGlyphID) then
-            iFinalDuration = iFinalDuration + tAuraTable.tGlyphDuration.iExtraDuration
-        end
-    end
     if tAuraTable.iSetBonusDuration ~= nil then
         if CheckForSet(tAuraTable.iSetBonusDuration) then
             iFinalDuration = iFinalDuration + tAuraTable.iSetBonusDuration.iIncDuration
@@ -58,25 +27,10 @@ local function CalculateDurationFromTalents(tAuraTable)
     return iFinalDuration
 end
 
-local function HandleRefreshAndIncreasedDurationOnTable(tData)
-    for _, v in pairs(tData) do
-        HandleRefreshTalents(v)
-        HandleIncreaseDurationGlyphs(v)
-    end
-end
-
-local function CheckTalentsAndGlyphs(tAuraData)
-    HandleRefreshAndIncreasedDurationOnTable(tAuraData.tDamageInfos)
-    HandleRefreshAndIncreasedDurationOnTable(tAuraData.tCastInfos or {})
-    for _, v in pairs(tAuraData.tSpellsInfos) do
-        HandleRefreshTalents(v)
-        v.iFinalDuration = CalculateDurationFromTalents(v)
-    end
-end
-
 local function SetupSpellGroups(tAuraData)
     for _, v in pairs(tAuraData.tSpellsInfos) do
         v.sSlotName = v.sGroup or v.sName
+        v.iFinalDuration = FallbackDuration(v)
     end
 end
 
@@ -154,8 +108,6 @@ local function FormatAndBroadcast()
     SetupBlacklist(tAuraData, tAuraData.tBlacklist)
     MarkPipTrackedSpells(tAuraData)
     SetupDoTOrder(tAuraData, tAuraData.tForceDoTOrder)
-    tAuraData.fnCheckTalentsAndGlyphs = function() CheckTalentsAndGlyphs(tAuraData) end
-    CheckTalentsAndGlyphs(tAuraData)
 
     MBT.formattedClassData = tAuraData
     MBT:FireEvent("MultiBossTracker_ClassData_Formatted", tAuraData)

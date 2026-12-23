@@ -321,22 +321,177 @@ end
 -- profile 切换 / 复制 / 重置后，把所有"应用层"重跑一遍：
 -- 配置数据已经是新值了，但 UI、安全宏、formatter 缓存等需要主动刷新才能反映。
 function MBT:OnProfileChanged()
-    -- 触发 formatter 重读 bindings/blacklist → 进而触发 ClickCast.RefreshAll 重生成安全宏
+    if InCombatLockdown() then
+        if self.profileRefreshPending then return end
+        self.profileRefreshPending = true
+        self:DeferIfInCombat(function()
+            self.profileRefreshPending = nil
+            self:OnProfileChanged()
+        end)
+        return
+    end
+    -- 隐藏名单、阶段和实例设置也属于档案，先按新配置重新选择阵容。
+    MBT:FireEvent("MultiBossTracker_ZoneData_LateInit")
+    -- 同一次格式化会重读绑定、黑名单与排序，避免重复写入所有安全宏。
     MBT:FireEvent("MultiBossTracker_BindingsChanged")
-    MBT:FireEvent("MultiBossTracker_BlacklistChanged")
 
     -- UI 类的应用函数（每个都安全：未初始化时直接跳过）
     if MBT.ApplyCompactToAll  then MBT:ApplyCompactToAll() end
     if MBT.ApplyPortraitMode  then MBT:ApplyPortraitMode() end
+    if MBT.UpdateDotSize      then MBT:UpdateDotSize() end
     if MBT.UpdateDotTextSize  then MBT:UpdateDotTextSize() end
     if MBT.ApplyBackgroundOpacity then MBT:ApplyBackgroundOpacity() end
     if MBT.UpdateBarTexture   then MBT:UpdateBarTexture() end
     if MBT.ApplyScale         then MBT.ApplyScale() end   -- 内部会调 ApplyAnchor
-    if MBT.ApplyAnchor        then MBT.ApplyAnchor() end
     if MBT.SetLocked          then MBT.SetLocked(MBT.db.profile.bLocked) end
 
     -- target 高亮可能因为不同 profile 的 bindings 颜色发生变化
     if MBT.UpdateTargetHighlight then MBT:UpdateTargetHighlight() end
+end
+
+-- 诊断只在手动执行命令时读取当前快照，不刷新区域、不改目标和安全属性。
+local function visibleRow(key)
+    local btn = MBT.BossFrames and MBT.BossFrames[key]
+    if btn and btn:IsShown() then return btn end
+end
+
+local function rowForGUID(guid)
+    local npc = guid and select(6, strsplit("-", guid))
+    if not npc then return end
+    for _, key in ipairs(MBT.FRAME_IDS) do
+        local btn = visibleRow(key)
+        if btn and btn.npcID == npc then return npc, key, btn end
+    end
+    return npc
+end
+
+local function printRoster(console)
+    local sub = GetSubZoneText()
+    local bound, pending = MBT.GetBoundEncounter(), MBT.GetPendingEncounter()
+    console:Print(("区域 %s  子区域 %s  已绑定遭遇 %s  待切换 %s"):format(
+        GetZoneText() or "?", sub and sub ~= "" and sub or "无",
+        bound ~= 0 and bound or "无编号", pending or "无"))
+    local any = false
+    for _, key in ipairs(MBT.FRAME_IDS) do
+        local btn = visibleRow(key)
+        if btn then
+            any = true
+            local state = btn.dead and "已死亡" or btn.lost and "失去追踪"
+                or btn.awaiting and "待确认" or btn.guid and "已发现" or "尚未定位"
+            local name = btn.realName or btn.targetName or "?"
+            local diff = name ~= btn.bossName and ("  宏名 " .. (btn.bossName or "未绑定")) or ""
+            console:Print(("[%s] NPCID=%s  %s  %s%s"):format(key, btn.npcID or "?", state, name, diff))
+        end
+    end
+    if not any then console:Print("当前没有可见框体。") end
+end
+
+local function printCheck(console)
+    local meta = C_AddOns and C_AddOns.GetAddOnMetadata or GetAddOnMetadata
+    local version, build = GetBuildInfo()
+    console:Print(("插件 %s  客户端 %s (%s)  战斗锁定 %s"):format(
+        meta and meta(addonName, "Version") or "?", version or "?", build or "?", InCombatLockdown() and "是" or "否"))
+    local t = MBT._lastClickedTime
+    console:Print(t and ("上次点击 [%s]  %.1f 秒前"):format(MBT._lastClickedFrameID or "?", GetTime()-t)
+        or "尚未记录框体点击。")
+    local any = false
+    for _, unit in ipairs({"target", "mouseover"}) do
+        local guid = UnitGUID(unit)
+        if guid then
+            any = true
+            local id, key, btn = rowForGUID(guid)
+            local name = UnitName(unit)
+            local label = unit == "target" and "目标" or "鼠标指向"
+            local prefix = ("%s NPCID=%s  原名「%s」"):format(label, id or "?", name or "?")
+            if btn then
+                -- 核对当前实际生效的无修饰左键，避免只看到行上的缓存名。
+                local macro = MBT.GetClickMacro(btn, 1)
+                local bound = macro:match("/targetexact ([^\n]+)")
+                local status = macro == "" and "左键未绑定" or (not name or not bound) and "无法核对"
+                    or name == bound and "姓名一致" or "|cFFFF6666姓名不一致|r"
+                if btn.guid and btn.guid ~= guid then status = status .. "  同 NPCID，GUID 不同" end
+                console:Print(("%s  [%s] 左键绑定「%s」  %s"):format(prefix, key, bound or "无", status))
+            else
+                local hidden = MBT.db.profile.hiddenNPCs[id]
+                console:Print(prefix .. (hidden and "  已在设置隐藏" or "  未匹配可见框体"))
+            end
+        end
+    end
+    if not any then console:Print("没有目标或鼠标指向单位，请先选中要核对的怪物。") end
+end
+
+local function printDots(console)
+    local guid = UnitGUID("target")
+    if not guid then console:Print("请先选中要核对 DoT 的目标。"); return end
+    local npc, key, btn = rowForGUID(guid)
+    if not btn then console:Print("当前目标未匹配可见框体。"); return end
+    if btn.guid and btn.guid ~= guid then
+        console:Print(("框体 [%s] 与目标的 NPCID 相同，但 GUID 不同，不能比较计时。"):format(key))
+        return
+    end
+    console:Print(("[%s] %s  NPCID=%s  剩余秒数，差值为插件减游戏"):format(key, UnitName("target") or "?", npc))
+    local now = GetTime()
+    local data = MBT.formattedClassData
+    local auras = MBT.ReadTrackedAuras and MBT.ReadTrackedAuras("target") or {}
+    local ids, slots = {}, {}
+    for _, slot in pairs(btn.dotSlots or {}) do
+        local id = slot.spellID
+        if id and (slot.isActive or slot.expirationTime or slot.targetGUID == guid) then
+            if slot.targetGUID and slot.targetGUID ~= guid then
+                console:Print(("法术 %d 的 GUID 不同，跳过旧计时。"):format(id))
+            else
+                ids[#ids+1], slots[id] = id, slot
+                if not MBT.ReadTrackedAuras then auras[id] = MBT.ReadPlayerAura("target", id) end
+            end
+        end
+    end
+    -- 同时显示有游戏光环但缺失插件计时的情况。
+    for id in pairs(auras) do if not slots[id] then ids[#ids+1] = id end end
+    table.sort(ids)
+    for _, id in ipairs(ids) do
+        local slot, aura = slots[id], auras[id]
+        local name = (slot and slot.spellName) or (data and data.tDotAuras[id])
+        local info = data and data.tSpellsInfos[name]
+        local display = (GetSpellInfo and GetSpellInfo(id)) or name or "?"
+        local expires = slot and slot.expirationTime
+        local game = aura and aura.expirationTime
+        local remaining = expires and expires - now
+        local timer = not remaining and (slot and "已过期或移除" or "无计时") or remaining <= 0 and "已过期"
+            or not slot.isActive and "未激活" or ("%.1f"):format(remaining)
+        local diff = (game and remaining and remaining > 0 and slot.isActive)
+            and ("  差值 %+.1f"):format(expires - game) or ""
+        if info and info.bEnabled == false then timer = timer .. "（图标已隐藏）" end
+        console:Print(("%s (%d)  游戏 %s  插件 %s %s%s"):format(display, id,
+            game and ("%.1f"):format(game-now) or "未读到", timer, slot and slot.sourceKind or "", diff))
+    end
+    if #ids == 0 then console:Print("当前未发现你的受追踪光环或插件计时。") end
+end
+
+local function printMacros(console, input)
+    local which, modifier = input:match("^showmacro%s*(%S*)%s*(.*)$")
+    local modifiers = {shift="Shift", ctrl="Ctrl", alt="Alt", [""]="无修饰"}
+    if modifiers[which] and modifier == "" then modifier, which = which, "" end
+    which = which == "" and "A" or which:upper()
+    if not which:match("^[A-J]$") or not modifiers[modifier] then
+        console:Print("用法 /mbt showmacro [A-J] [shift/ctrl/alt]")
+        return
+    end
+    local btn = visibleRow(which)
+    if not btn then console:Print("框体 " .. which .. " 已隐藏或未创建。"); return end
+    console:Print(("[%s] 绑定「%s」  %s  %s"):format(which, btn.bossName or "无", modifiers[modifier],
+        UnitExists("target") and "有目标" or "无目标"))
+    if btn.mbtClickWrapped == false and not UnitExists("target") then
+        console:Print("当前客户端未启用空目标分支，请先选中任一单位再点击施法。")
+    end
+    local any = false
+    for i, label in ipairs({"左键","右键","中键","侧键4","侧键5"}) do
+        local macro = MBT.GetClickMacro(btn, i, modifier)
+        if macro ~= "" then
+            console:Print(("|cFFFFD200[%s]|r %s"):format(label, macro:gsub("\n+", "  ")))
+            any = true
+        end
+    end
+    if not any then console:Print("该修饰键下没有绑定，请在点击施法设置中检查。") end
 end
 
 function MBT.AceAddon:OnInitialize()
@@ -380,7 +535,7 @@ function MBT.AceAddon:OnInitialize()
             if MBT.GetCurrentEncounter then
                 local iEnc = MBT.GetCurrentEncounter()
                 if iEnc == 0 then
-                    self:Print("|cFFFFFF66当前编码:|r 未确定（回退到该副本的第一个 boss）")
+                    self:Print("|cFFFFFF66当前编码:|r 无独立遭遇编号")
                 else
                     self:Print(("|cFFFFFF66当前编码:|r %d"):format(iEnc))
                 end
@@ -392,39 +547,20 @@ function MBT.AceAddon:OnInitialize()
                     self:Print(("  %s: |cFFFFFFFF%s|r  NPCID=%s"):format(unit, UnitName(unit) or "?", npcID))
                 end
             end
-        elseif input:match("^showmacro") then
-            -- 打印当前每个框体的点击施法宏，用来排查"为什么按了没反应"
-            local which = input:match("^showmacro%s+(%S+)") or "A"
-            which = which:upper()
-            local btn = MBT.BossFrames and MBT.BossFrames[which]
-            if not btn then
-                self:Print("找不到框体 " .. which)
-            else
-                self:Print(("|cFF66CCFF框体 %s|r 当前 boss：%s"):format(which, btn.bossName or "(空)"))
-                local labels = {"左键","右键","中键","侧键4","侧键5"}
-                local printed = 0
-                for i, name in ipairs(labels) do
-                    local m = btn:GetAttribute("*macrotext" .. i) or ""
-                    if m ~= "" then
-                        -- 把多行宏压成单行 \\n 形式，便于一次看完
-                        local oneline = m:gsub("\n+", " / "):gsub("^%s+", ""):gsub("%s+$", "")
-                        self:Print(("|cFFFFD200[%s]|r %s"):format(name, oneline))
-                        printed = printed + 1
-                    end
-                end
-                if printed == 0 then
-                    self:Print("|cFFFF6666没有任何按键绑定。|r 去 /mbt → 点击施法 里设置一下。")
-                else
-                    self:Print(("|cFF999999（其余 %d 个按键未绑定）|r"):format(#labels - printed))
-                end
-            end
+        elseif input == "roster" then printRoster(self)
+        elseif input == "check" then printCheck(self)
+        elseif input == "dotdebug" then printDots(self)
+        elseif input == "showmacro" or input:match("^showmacro%s") then printMacros(self, input)
         elseif input == "config" or input == "" then
             if MBT.OpenOptions then MBT:OpenOptions() end
         else
             self:Print("|cFF66CCFF多目标 Boss 追踪|r 命令列表：")
             self:Print("  /mbt            -- 打开设置面板")
             self:Print("  /mbt where      -- 显示当前区域和目标信息（用于排查）")
-            self:Print("  /mbt showmacro [A-E]  -- 打印某个框体的点击施法宏")
+            self:Print("  /mbt roster     -- 查看已绑定和待切换的遭遇、可见框体状态")
+            self:Print("  /mbt check      -- 核对目标、鼠标指向、绑定名和最近点击")
+            self:Print("  /mbt dotdebug   -- 比较目标身上的本人光环和插件倒计时")
+            self:Print("  /mbt showmacro [A-J] [shift/ctrl/alt]  -- 显示实际绑定的宏")
             self:Print("  /mbt lock       -- 锁定框体位置")
             self:Print("  /mbt unlock     -- 解锁以便拖动")
             self:Print("  /mbt reset      -- 复位到屏幕中央")

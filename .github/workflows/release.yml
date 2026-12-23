@@ -36,6 +36,7 @@ jobs:
             --exclude 'TEXTURE-SOURCES.md' \
             --exclude '_wa_source' \
             --exclude 'new ui design' \
+            --exclude 'tests' \
             --exclude 'assets' \
             --exclude '*.zip' \
             --exclude '*.tar.gz' \

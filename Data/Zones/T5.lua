@@ -35,8 +35,9 @@ tZonesData.tZones = {
                 ["C"] = { sNPCID = "24224", sTarName = "Corrupted Lightning Totem", iIcon = 136051 }, -- 腐化闪电图腾 (放下立刻打掉)
                 iNextEncounter = 1193,
             },
-            [1193] = { -- 妖术领主玛拉卡斯 (8 个随从每周随机上 4 个，靠名牌/悬浮只显示在场的)
+            [1193] = { -- 妖术领主玛拉卡斯：A 固定，八选四，未确认完整阵容时保留全部随从
                 bDynamicRoster = true,
+                iExpectedAdds = 4,
                 ["A"] = { sNPCID = "24239", sTarName = "Hex Lord Malacrass", iIcon = 134301 }, -- 妖术领主玛拉卡斯 (BOSS 本体)
                 ["B"] = { sNPCID = "24240", sTarName = "Alyson Antille",     iIcon = 135987 }, -- 阿莱松·安提雷 (血精灵治疗，优先杀/断)
                 ["C"] = { sNPCID = "24241", sTarName = "Thurg",              iIcon = 132355 }, -- 索尔格 (食人魔战士)

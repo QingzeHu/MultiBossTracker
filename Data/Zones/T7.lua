@@ -13,8 +13,9 @@ local tKarazhan = {
         ["C"] = { sNPCID = "16152", sTarName = "Attumen the Huntsman", iIcon = 132355 },
         iNextEncounter = 653,
     },
-    [653] = { -- 莫罗斯：随从六选四，沿用名牌 / 目标 / 悬浮发现的动态阵容
+    [653] = { -- 莫罗斯：A 固定，六选四，未确认完整阵容时保留全部随从
         bDynamicRoster = true,
+        iExpectedAdds = 4,
         ["A"] = { sNPCID = "15687", sTarName = "Moroes",                    iIcon = 132320 },
         ["B"] = { sNPCID = "19875", sTarName = "Baroness Dorothea Millstipe", iIcon = 136207 },
         ["C"] = { sNPCID = "19874", sTarName = "Baron Rafe Dreuger",         iIcon = 135873 },
@@ -113,7 +114,11 @@ local tZonesData = {}
 tZonesData.sName = "T7"
 tZonesData.tBlacklistKey = "tT7"
 tZonesData.tZones = {
-    ["Karazhan"] = { ["Encounters"] = tKarazhan },
+    ["Karazhan"] = {
+        Encounters = tKarazhan,
+        -- 仅在卡拉赞内使用。客户端不报此子区时，仍走击杀推进和单位检测。
+        tSubZoneEncounters = { ["宴会厅"] = 653, ["Banquet Hall"] = 653 },
+    },
     ["Opera Hall"] = tKarazhan[655],
     ["Master's Terrace"] = tKarazhan[662],
     ["Servants' Quarters"] = { -- 地下室随机稀有首领三选一，无独立 encounter 编号

@@ -164,11 +164,13 @@ end
 
 -- 带逐帧职业色（阵营冠军）的优先用职业色，其它走默认/自定义色
 local function applyBarColorNormal(hp, btn)
-    if btn and btn.hpColorNormal then hp:SetStatusBarColor(unpack(btn.hpColorNormal))
+    if btn and btn.awaiting then hp:SetStatusBarColor(0.25, 0.25, 0.25)
+    elseif btn and btn.hpColorNormal then hp:SetStatusBarColor(unpack(btn.hpColorNormal))
     else hp:SetStatusBarColor(getBarColorNormal()) end
 end
 local function applyBarColorHighlight(hp, btn)
-    if btn and btn.hpColorHighlight then hp:SetStatusBarColor(unpack(btn.hpColorHighlight))
+    if btn and btn.awaiting then hp:SetStatusBarColor(0.25, 0.25, 0.25)
+    elseif btn and btn.hpColorHighlight then hp:SetStatusBarColor(unpack(btn.hpColorHighlight))
     else hp:SetStatusBarColor(getBarColorHighlight()) end
 end
 
@@ -183,8 +185,8 @@ local HP_BG_RGBA = { 0.15, 0.05, 0.05, 0.7 }
 
 -- Format remaining time the WoW way
 local function FormatTime(t)
-    if t > 60 then return ("%dm"):format(math.floor(t / 60)) end
-    if t > 10 then return ("%d"):format(math.floor(t)) end
+    if t >= 60 then return ("%d:%02d"):format(math.floor(t / 60), math.floor(t) % 60) end
+    if t >= 10 then return ("%d"):format(math.floor(t)) end
     return ("%.1f"):format(t)
 end
 
@@ -227,7 +229,7 @@ local function CreateBossFrame(frameID, parent)
     -- 记录最近一次点击：UI_ERROR_MESSAGE 收到 facing 错误时用来定位是哪个 boss 框点的
     -- 同时：如果这个 boss 处于"facing 模式"（最近有过 facing 错误），用户继续狂点视为继续在错
     --      → 直接刷新 1.5s 闪烁 + 续期模式过期时间。绕过 UI_ERROR_MESSAGE 的节流抑制
-    btn:HookScript("OnClick", function(self)
+    btn:HookScript("PostClick", function(self)
         local now = GetTime()
         MBT._lastClickedFrameID = self.frameID
         MBT._lastClickedTime = now
@@ -929,19 +931,25 @@ local function LayoutDotRow(btn)
 end
 MBT.LayoutDotRow = LayoutDotRow
 
--- Wipe all DoT slots on this frame (called on zone change).
+local UpdateSlotGlow, UpdateBossComboGlow, UpdatePipsForBoss
+
+local function resetDot(slot)
+    slot.stackCount, slot.isActive = 0, false
+    slot.expirationTime, slot.sourceKind, slot.lastText = nil, nil, nil
+    slot.cd:Clear()
+    slot.stacks:SetText("")
+    slot.timeText:SetText("")
+    UpdateSlotGlow(slot)
+end
+
 local function ClearDots(btn)
-    for slot, f in pairs(btn.dotSlots) do
-        f:Hide()
-        f.iOrder = nil
-        f.cd:Clear()
-        -- 关键：层数 / 到期 / 数字文本一并归零，否则会残留到下一场战斗
-        -- （pip 行 / combo glow 读的是 stackCount，且对隐藏 slot 也照读 —— 见 readStacks）
-        f.stackCount = 0
-        f.expirationTime = nil
-        if f.stacks then f.stacks:SetText("") end
-        if f.timeText then f.timeText:SetText("") end
+    for _, slot in pairs(btn.dotSlots) do
+        slot:Hide()
+        resetDot(slot)
+        slot.iOrder, slot.spellID, slot.spellName, slot.targetGUID = nil, nil, nil, nil
     end
+    UpdateBossComboGlow(btn)
+    UpdatePipsForBoss(btn)
 end
 MBT.ClearDots = ClearDots
 
@@ -954,8 +962,9 @@ function MBT:RefreshAllDotOrders()
         for _, slot in pairs(btn.dotSlots or {}) do
             if slot.spellName then
                 local info = cd.tSpellsInfos[slot.spellName]
-                if info and info.iOrder then
-                    slot.iOrder = info.iOrder
+                if info then slot.iOrder = info.iOrder or 999 end
+                if not slot.isActive and (not MBT.db.profile.bShowMissingDoTs or not info or not info.bEnabled) then
+                    slot:Hide()
                 end
             end
         end
@@ -1026,22 +1035,19 @@ cdUpdater:SetScript("OnUpdate", function(_, elapsed)
     cdAccum = 0
     local now = GetTime()
     for _, btn in pairs(MBT.BossFrames) do
-        for _, slot in pairs(btn.dotSlots) do
-            if slot:IsShown() and slot.expirationTime then
-                local rem = slot.expirationTime - now
-                if rem > 0 then
-                    if rem >= 60 then
-                        slot.timeText:SetText(("%dm"):format(math.ceil(rem / 60)))
-                    elseif rem >= 10 then
-                        slot.timeText:SetText(("%d"):format(math.floor(rem)))
-                    else
-                        slot.timeText:SetText(("%.1f"):format(rem))
-                    end
-                else
-                    slot.timeText:SetText("")
+        for key, slot in pairs(btn.dotSlots) do
+            local expiry = slot.expirationTime
+            if expiry and expiry <= now then
+                MBT.ExpireDot(btn.npcID, key, slot.targetGUID, slot.spellID, expiry)
+                if slot.expirationTime == expiry then
+                    MBT.ApplyDotRemove(btn, {sSlotName=key, spellID=slot.spellID, targetGUID=slot.targetGUID})
                 end
-            else
-                if slot.timeText then slot.timeText:SetText("") end
+            elseif expiry and slot:IsShown() then
+                local label = FormatTime(expiry - now)
+                if slot.lastText ~= label then
+                    slot.lastText = label
+                    slot.timeText:SetText(label)
+                end
             end
         end
     end
@@ -1052,7 +1058,7 @@ local LCG = LibStub and LibStub("LibCustomGlow-1.0", true)
 
 -- 单个 DoT 槽位高亮：仅当 spell 配了 iGlowAtStacks 时启用
 -- 当前没有任何 spell 用这个 —— 印记的"双 6 终结技"信号走 combo glow（见下）
-local function UpdateSlotGlow(slot, threshold, stacks)
+UpdateSlotGlow = function(slot, threshold, stacks)
     if not slot or not LCG then return end
     local shouldOn = threshold and stacks and stacks >= threshold
     if shouldOn then
@@ -1118,7 +1124,7 @@ local function stopComboGlow(btn, c)
     if LCG.ProcGlow_Stop then LCG.ProcGlow_Stop(btn, c.sName) end
 end
 
-local function UpdateBossComboGlow(btn)
+UpdateBossComboGlow = function(btn)
     if not LCG or not btn then return end
     local cd = MBT.formattedClassData
     if not cd or not cd.tComboGlows then return end
@@ -1173,9 +1179,10 @@ local function paintSeg(tex, on, c)
     if on then tex:SetColorTexture(c[1], c[2], c[3], 1)
     else       tex:SetColorTexture(PIP_DARK[1], PIP_DARK[2], PIP_DARK[3], 1) end
 end
-local function UpdatePipsForBoss(btn)
+UpdatePipsForBoss = function(btn)
     if not btn.pipRow:IsShown() then return end
     local cfg = getPipConfig()
+    if not cfg then return end
     local topStacks = readStacks(btn.dotSlots[cfg.tSpells[1]])
     local botStacks = readStacks(btn.dotSlots[cfg.tSpells[2]])
     local tc, bc = cfg.tColors[1], cfg.tColors[2]
@@ -1189,105 +1196,83 @@ local function UpdatePipsForBoss(btn)
 end
 MBT.UpdatePipsForBoss = UpdatePipsForBoss
 
--- Apply a "package" payload onto the frame's slot ("Add" semantics).
-local function ApplyDotAdd(btn, pkg)
+-- 快照按 GUID 和法术 ID 校验。共槽的旧移除事件不能清掉新法术。
+function MBT.ApplyDotAdd(btn, pkg)
+    if btn.dead or (btn.guid and pkg.targetGUID and btn.guid ~= pkg.targetGUID) then return end
     local slot = btn.dotSlots[pkg.sSlotName]
     if not slot then
         slot = btn.CreateDotSlot()
         btn.dotSlots[pkg.sSlotName] = slot
     end
-    slot.spellName = pkg.sSpellName    -- 记下当前展示的具体咒语，方便排序变更时重读 iOrder
-    -- 初始 APPLY 时如果 boss 身上已经多层（部分技能首次 apply 就带层数），从 pkg.iStacks 读
-    slot.stackCount = pkg.iStacks or 1
-
-    -- 黑名单中的咒语：只跟踪 stackCount 给 pip 行用，不画图标 / 不参与 dot row 布局
-    -- （能走到这里说明它是 pip-tracked，dispatcher 透传了事件；否则根本不会进 ApplyDotAdd）
-    if MBT.db and MBT.db.profile.tBlacklist[pkg.sSpellName] then
+    local shown, order = slot:IsShown(), slot.iOrder
+    slot.spellName, slot.spellID = pkg.sSpellName, pkg.spellID
+    slot.targetGUID, slot.sourceKind = pkg.targetGUID, pkg.sourceKind
+    slot.stackCount, slot.isActive = pkg.iStacks or 1, true
+    slot.expirationTime, slot.lastText = pkg.expirationTime, nil
+    if MBT.db.profile.tBlacklist[pkg.sSpellName] then
+        -- 关闭图标后仍保留印记条的时间，确保无 REMOVED 事件也能正常熄灭。
         slot:Hide()
         slot.iOrder = nil
-        slot.expirationTime = nil
-        UpdateBossComboGlow(btn)
-        UpdatePipsForBoss(btn)
-        LayoutDotRow(btn)
-        return
-    end
-
-    slot.tex:SetTexture(pkg.icon)
-    slot.iOrder = pkg.iOrder or 999
-    -- DoT 存在时 -> 显示原始图标颜色（不染色）。过期后由 ApplyDotRemove 改成灰色。
-    slot.tex:SetVertexColor(1, 1, 1)
-    slot:Show()
-    -- Cooldown swipe + 记录到期时间给 OnUpdate 用
-    if pkg.duration and pkg.expirationTime then
-        slot.cd:SetCooldown(pkg.expirationTime - pkg.duration, pkg.duration)
-        slot.expirationTime = pkg.expirationTime
-    else
-        slot.expirationTime = nil
-        slot.timeText:SetText("")
-    end
-    slot.stacks:SetText(pkg.iStacks and tostring(pkg.iStacks) or "")
-    UpdateSlotGlow(slot, pkg.iGlowAtStacks, pkg.iStacks)
-    UpdateBossComboGlow(btn)
-    UpdatePipsForBoss(btn)
-    LayoutDotRow(btn)
-end
-MBT.ApplyDotAdd = ApplyDotAdd
-
-local function ApplyDotRefresh(btn, pkg)
-    local slot = btn.dotSlots[pkg.sSlotName]
-    if not slot or not slot:IsShown() then return end
-    if pkg.duration and pkg.expirationTime then
-        slot.cd:SetCooldown(pkg.expirationTime - pkg.duration, pkg.duration)
-        slot.expirationTime = pkg.expirationTime
-    end
-end
-MBT.ApplyDotRefresh = ApplyDotRefresh
-
-local function ApplyDotRemove(btn, pkg)
-    local slot = btn.dotSlots[pkg.sSlotName]
-    if not slot then return end
-    -- DoT 移除：层数清零，高亮收掉，combo 重新评估
-    slot.stackCount = 0
-    UpdateSlotGlow(slot, nil, nil)
-    UpdateBossComboGlow(btn)
-    UpdatePipsForBoss(btn)
-    if MBT.db.profile.bShowMissingDoTs and not pkg.bForceClear then
-        slot.tex:SetVertexColor(0.4, 0.4, 0.4)
         slot.cd:Clear()
-        slot.expirationTime = nil
+        slot.stacks:SetText("")
         slot.timeText:SetText("")
+        UpdateSlotGlow(slot)
     else
+        slot.tex:SetTexture(pkg.icon)
+        slot.tex:SetVertexColor(1, 1, 1)
+        slot.iOrder = pkg.iOrder or 999
+        slot:Show()
+        if pkg.duration and pkg.expirationTime then
+            slot.cd:SetCooldown(pkg.expirationTime - pkg.duration, pkg.duration)
+        else
+            slot.cd:Clear()
+            slot.timeText:SetText("")
+        end
+        slot.stacks:SetText(pkg.iStacks and pkg.iStacks > 1 and tostring(pkg.iStacks) or "")
+        UpdateSlotGlow(slot, pkg.iGlowAtStacks, pkg.iStacks)
+    end
+    UpdateBossComboGlow(btn)
+    UpdatePipsForBoss(btn)
+    if shown ~= slot:IsShown() or order ~= slot.iOrder then LayoutDotRow(btn) end
+end
+
+function MBT.ApplyDotRemove(btn, pkg)
+    local slot = btn.dotSlots[pkg.sSlotName]
+    if not slot or (pkg.spellID and slot.spellID ~= pkg.spellID)
+        or (pkg.sSpellName and slot.spellName ~= pkg.sSpellName)
+        or (pkg.targetGUID and slot.targetGUID ~= pkg.targetGUID) then return end
+    resetDot(slot)
+    if MBT.db.profile.bShowMissingDoTs and not pkg.bForceClear
+        and not MBT.db.profile.tBlacklist[slot.spellName] then
+        slot.tex:SetVertexColor(0.4, 0.4, 0.4)
+    elseif slot:IsShown() then
         slot:Hide()
         slot.iOrder = nil
-        slot.expirationTime = nil
-        slot.timeText:SetText("")
         LayoutDotRow(btn)
     end
-end
-MBT.ApplyDotRemove = ApplyDotRemove
-
-local function ApplyDotStack(btn, pkg)
-    local slot = btn.dotSlots[pkg.sSlotName]
-    if not slot then return end
-    slot.stackCount = pkg.iStacks or 1
-    slot.stacks:SetText(pkg.iStacks and pkg.iStacks > 1 and tostring(pkg.iStacks) or "")
-    UpdateSlotGlow(slot, pkg.iGlowAtStacks, pkg.iStacks)
     UpdateBossComboGlow(btn)
     UpdatePipsForBoss(btn)
 end
-MBT.ApplyDotStack = ApplyDotStack
 
 -- 单位死亡时清掉所有"战斗中"的瞬时状态：DoT 图标 + 层数、pip 行、combo 高亮、团标、施法条，血条压 0。
 -- 否则 boss / 小怪死后这些会卡住：团标残影会和团长新标记叠成两个；术士印记层数会一直保留、串到下一场战斗。
 local function ClearBossCombat(btn)
     if not btn then return end
-    ClearDots(btn)               -- DoT 图标 + 层数（stackCount）全部归零
-    UpdatePipsForBoss(btn)       -- pip 行按归零后的层数重画（回到 0/N 全暗）
-    UpdateBossComboGlow(btn)     -- 层数已清零 → 把还亮着的 combo glow 关掉
+    ClearDots(btn)
+    btn.dead, btn.lost, btn.awaiting, btn.lastPct = true, nil, nil, nil
     if btn.markerIcon then btn.markerIcon:Hide() end
-    if btn.hp then btn.hp:SetValue(0) end
-    if btn.pctText then btn.pctText:SetText("") end
+    btn.hp:SetValue(0)
+    btn.pctText:SetText("0%")
+    btn.pctText:SetTextColor(1, 1, 1)
     if btn.cast then btn.cast:Hide(); btn.cast:SetScript("OnUpdate", nil) end
+    if MBT.StopPlayerCast then MBT.StopPlayerCast(btn) end
+    if MBT.StopChannel then MBT.StopChannel(btn) end
+    if btn._facingHideTimer then btn._facingHideTimer:Cancel(); btn._facingHideTimer = nil end
+    btn._facingModeExpiry, btn._facingFlashActive = nil, nil
+    if btn.statusText then btn.statusText:SetText("") end
+    if MBT._lastClickedFrameID == btn.frameID then
+        MBT._lastClickedFrameID, MBT._lastClickedTime = nil, nil
+    end
 end
 MBT.ClearBossCombat = ClearBossCombat
 
@@ -1319,6 +1304,7 @@ function MBT:UpdateTargetHighlight()
     local targetNPCID = guid and select(6, strsplit("-", guid)) or nil
     for _, btn in pairs(MBT.BossFrames or {}) do
         local match = btn:IsShown() and btn.npcID and btn.npcID == targetNPCID
+            and (not btn.guid or guid == btn.guid)
         MBT:HighlightFrame(btn, match)
     end
 end
@@ -1352,79 +1338,100 @@ local function BuildClassPrefix(label, classToken)
     return "[" .. label .. "]"
 end
 
--- Update the frame to reflect new boss data (called on MultiBossTracker_ChangeZone).
-local function ApplyZoneSlot(btn, slotData)
-    if not slotData or not slotData.sNPCID then
-        btn:Hide()
-        if btn.modelFrame then btn.modelFrame:ClearModel() end
-        if btn.portrait2D then btn.portrait2D:SetTexture("") end
-        btn.lastModelGUID = nil
-        btn.lastPortraitGUID = nil
-        btn.namePrefix = nil
-        btn.hpColorNormal = nil
-        btn.hpColorHighlight = nil
-        ClearDots(btn)
-        return
+-- 只更新显示层。战斗中候选行转为确认状态时，安全按钮及其宏、位置保持原样。
+local function renderState(btn)
+    local shade = btn.awaiting and 0.73 or 1
+    btn.nameText:SetTextColor(shade, shade, shade)
+    btn.nameText:SetText((btn.namePrefix or "") .. (btn.realName or btn.targetName or "?"))
+    local value = btn.lastPct
+    if btn.lost or btn.awaiting then
+        btn.pctText:SetTextColor(0.76, 0.76, 0.76)
+    else
+        btn.pctText:SetTextColor(1, 1, 1)
     end
-    btn:Show()
-    btn.npcID = slotData.sNPCID
-    btn.targetName = slotData.sTarName
-    btn.namePrefix = BuildClassPrefix(slotData.sSpec, slotData.sClass)
-    -- 阵营冠军：血条改用职业色（其它 boss 无 sClass → nil → HighlightFrame 回退默认红）
-    btn.hpColorNormal, btn.hpColorHighlight = ClassBarColors(slotData.sClass)
-    -- 清掉之前的 boss 头像；HealthUpdater 找到 unit token 后会喂新数据
+    btn.pctText:SetText(value and ((btn.lost and "~" or "") .. value) or "--")
+end
+
+function MBT.SetFrameGUID(btn, guid)
+    if btn.guid and btn.guid ~= guid then ClearBossCombat(btn) end
+    btn.guid, btn.realName, btn.lastPct, btn.lost, btn.dead = guid, nil, nil, nil, nil
+    btn.awaiting = btn.candidate and not guid or nil
+    btn.lastModelGUID, btn.lastPortraitGUID = nil, nil
     if btn.modelFrame then btn.modelFrame:ClearModel() end
     if btn.portrait2D then btn.portrait2D:SetTexture("") end
-    if btn.markerIcon then btn.markerIcon:Hide() end
-    btn.lastModelGUID = nil
-    btn.lastPortraitGUID = nil
-    -- 切换 boss 时清掉旧高亮，下次 UpdateTargetHighlight 会重新判断
-    MBT:HighlightFrame(btn, false)
-    btn.nameText:SetText((btn.namePrefix or "") .. (slotData.sTarName or "?"))
     btn.hp:SetValue(100)
-    btn.pctText:SetText("100%")
-    btn.cast:Hide()
-    ClearDots(btn)
-    -- zone 切换：pip 行重置为全暗 + 0/N（如果有配置的话）
-    UpdatePipsForBoss(btn)
+    renderState(btn)
+    MBT:HighlightFrame(btn, guid and guid == UnitGUID("target"))
 end
-MBT.ApplyZoneSlot = ApplyZoneSlot
 
--- Update HP for a unit (called on MultiBossTracker_UpdateHealth).
+function MBT.FrameUnitSeen(btn, unit, guid)
+    if guid ~= btn.guid or UnitGUID(unit) ~= guid then return end
+    btn.lost, btn.awaiting, btn.dead = nil, nil, nil
+    btn.realName = UnitName(unit)
+    renderState(btn)
+    MBT:HighlightFrame(btn, guid == UnitGUID("target"))
+end
+
+function MBT.FrameUnitLost(btn, guid)
+    if btn.dead or btn.guid ~= guid then return end
+    btn.lost = true
+    if btn.markerIcon then btn.markerIcon:Hide() end
+    renderState(btn)
+end
+
+function MBT.ApplyZoneSlot(btn, slotData)
+    -- 同房间新增一名嘉宾时，其他已绑定的单位不重置血量、头像和读条。
+    if slotData and btn:IsShown() and btn.npcID == slotData.sNPCID and btn.guid
+        and btn.guid == MBT:TrackedGUID(btn.npcID) and not btn.dead
+        and btn.candidate == slotData.bCandidate and btn.targetName == slotData.sTarName then return end
+    ClearBossCombat(btn)
+    btn.guid = nil
+    btn.npcID = slotData and slotData.sNPCID
+    btn.targetName = slotData and slotData.sTarName
+    btn.candidate = slotData and slotData.bCandidate
+    btn.namePrefix = slotData and BuildClassPrefix(slotData.sSpec, slotData.sClass)
+    btn.hpColorNormal, btn.hpColorHighlight = ClassBarColors(slotData and slotData.sClass)
+    if not btn.npcID then
+        btn:Hide()
+        MBT.SetFrameGUID(btn, nil)
+        return
+    end
+    MBT.SetFrameGUID(btn, MBT:TrackedGUID(btn.npcID))
+    btn:Show()
+end
+
 local function UpdateHealthFromUnit(btn, unit)
-    if not unit or not UnitExists(unit) then return end
+    if not unit or not UnitExists(unit) or btn.dead then return end
+    local guid = UnitGUID(unit)
+    if not guid or guid ~= btn.guid then return end
     local maxHp = UnitHealthMax(unit)
     if not maxHp or maxHp == 0 then return end
-    local pct = UnitHealth(unit) / maxHp * 100
+    local pct = UnitHealth(unit) * 100 / maxHp
     btn.hp:SetValue(pct)
-    btn.pctText:SetText(("%d%%"):format(pct))
-    -- Real name (in case the boss was renamed during fight, e.g. Saurfang)
-    btn.nameText:SetText((btn.namePrefix or "") .. (UnitName(unit) or btn.targetName or "?"))
-    if pct <= 0 then
-        btn.hp:SetValue(0)
-        btn.pctText:SetText("")
+    local label = ("%d%%"):format(pct)
+    local name = UnitName(unit) or btn.realName
+    if label ~= btn.lastPct or name ~= btn.realName or btn.lost or btn.awaiting then
+        btn.lastPct, btn.realName, btn.lost, btn.awaiting = label, name, nil, nil
+        renderState(btn)
     end
 
     -- 顺便更新头像 —— 3D 模型和 2D 贴图都更新，这样切换模式立即生效。
     -- 关键：用 GUID 而不是 unit token 比对。HealthUpdater 在团战时每 0.1s 会换不同的 raidNNtarget
     -- 来定位同一只 boss，token 一直变但 GUID 不变。如果按 token 比，就会每 0.1s 重新 SetUnit 一次，
     -- 表现为头像鬼畜抖动。
-    local guid = UnitGUID(unit)
-    if guid then
-        if btn.modelFrame and btn.lastModelGUID ~= guid then
-            btn.modelFrame:SetUnit(unit)
-            if btn.modelFrame.SetPortraitZoom then
-                btn.modelFrame:SetPortraitZoom(1)   -- 头肩特写
-            end
-            if btn.modelFrame.RefreshCamera then
-                btn.modelFrame:RefreshCamera()
-            end
-            btn.lastModelGUID = guid
+    if btn.modelFrame and btn.lastModelGUID ~= guid then
+        btn.modelFrame:SetUnit(unit)
+        if btn.modelFrame.SetPortraitZoom then
+            btn.modelFrame:SetPortraitZoom(1)   -- 头肩特写
         end
-        if btn.portrait2D and btn.lastPortraitGUID ~= guid then
-            SetPortraitTexture(btn.portrait2D, unit)
-            btn.lastPortraitGUID = guid
+        if btn.modelFrame.RefreshCamera then
+            btn.modelFrame:RefreshCamera()
         end
+        btn.lastModelGUID = guid
+    end
+    if btn.portrait2D and btn.lastPortraitGUID ~= guid then
+        SetPortraitTexture(btn.portrait2D, unit)
+        btn.lastPortraitGUID = guid
     end
 
     -- 团标：每次 health 更新时同步一次 boss 当前的团标（星/圈/菱形/...）

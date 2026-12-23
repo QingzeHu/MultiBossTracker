@@ -307,7 +307,7 @@ local PHASES = {
                           { name = "山猫之灵",     npcID = "24143" },
                           { name = "腐化闪电图腾", npcID = "24224" },
                       } },
-                    -- 随从 8 选 4（每周服务器随机），靠名牌/悬浮只显示在场的
+                    -- 随从八选四。战前预留全部候选，确认四名后收起其余候选
                     { name = "妖术领主玛拉卡斯", npcID = "24239",
                       adds = {
                           { name = "阿莱松·安提雷", npcID = "24240" },
@@ -803,7 +803,7 @@ local function BuildOptionsTable()
                 args = {
                     intro = {
                         order = 0, type = "description", fontSize = "medium",
-                        name = "|cFFFFD200多目标 Boss 追踪|r — 一屏显示最多 5 个 boss 的血条、DoT、施法条，支持隔空点击施法。\n",
+                        name = "|cFFFFD200多目标 Boss 追踪|r — 一屏显示最多 10 个 boss 的血条、DoT、施法条，支持隔空点击施法。\n",
                     },
 
                     -- ===== 外观 =====
@@ -856,7 +856,7 @@ local function BuildOptionsTable()
                     },
                     bReverseGrowth = {
                         order = 12, type = "toggle", name = "Boss 框体从下往上堆叠",
-                        desc = "默认 5 个 boss 框体从屏幕上方往下方依次堆叠。\n勾选后改为从下往上 —— 适合把整个面板放在屏幕下半区的玩家。\n（注：不影响 DoT 图标的左右顺序，那个在 DoT 排序 标签里）",
+                        desc = "默认 boss 框体从屏幕上方往下方依次堆叠。\n勾选后改为从下往上 —— 适合把整个面板放在屏幕下半区的玩家。\n（注：不影响 DoT 图标的左右顺序，那个在 DoT 排序 标签里）",
                         width = "full",
                         get = function() return MBT.db.profile.bReverseGrowth end,
                         set = function(_, v)
@@ -953,7 +953,10 @@ local function BuildOptionsTable()
                         order = 21, type = "toggle", name = "显示未上的 DoT",
                         desc = "DoT 没上时仍显示一个灰色占位图标",
                         get = function() return MBT.db.profile.bShowMissingDoTs end,
-                        set = function(_, v) MBT.db.profile.bShowMissingDoTs = v end,
+                        set = function(_, v)
+                            MBT.db.profile.bShowMissingDoTs = v
+                            MBT:RefreshAllDotOrders()
+                        end,
                     },
                     bShowNPCCasts = {
                         order = 22, type = "toggle", name = "显示 Boss 施法条",

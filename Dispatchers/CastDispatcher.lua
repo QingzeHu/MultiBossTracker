@@ -1,86 +1,75 @@
--- Cast Dispatcher
--- Listens for NPC SPELL_CAST_START / FAILED / INTERRUPT and broadcasts MultiBossTracker_CastStarted /
--- MultiBossTracker_CastEnded so the per-frame cast bar can render.
-local addonName, MBT = ...
+-- 施法条也要跟随当前实例。其他同 ID 单位的施法与打断不能串行。
+local _, MBT = ...
+local frames, casts = {}, {}
 
-local bActive = false
-local tNPCIdToFrames, tFrameToNPCIds = {}, {}
-local tFrameList = MBT.FRAME_IDS
-
-local function StartCast(frameID, spellID)
-    if not spellID then return end
-    local name, _, icon, castTime = GetSpellInfo(spellID)
-    if not name then return end
-    MBT:FireEvent("MultiBossTracker_CastStarted", frameID, {
-        sSpellName     = name,
-        icon           = icon,
-        iDuration      = (castTime or 0) / 1000,
-        iExpirationTime = GetTime() + (castTime or 0) / 1000,
+local function finish(npc, text)
+    local active = casts[npc]
+    if not active then return end
+    casts[npc] = nil
+    MBT:FireEvent("MultiBossTracker_CastEnded", frames[npc], {
+        sSpellName=text, spellID=active.spellID, targetGUID=active.guid,
     })
 end
 
-local function EndCast(frameID)
-    MBT:FireEvent("MultiBossTracker_CastEnded", frameID, { sSpellName = "Failed" })
+local function spellInfo(id)
+    if GetSpellInfo then
+        local name, _, icon, ms = GetSpellInfo(id)
+        return name, icon, ms
+    end
+    local spell = C_Spell and C_Spell.GetSpellInfo and C_Spell.GetSpellInfo(id)
+    if spell then return spell.name, spell.iconID, spell.castTime end
 end
 
--- Color the source name when an interrupt is reported.
-local function ClassColored(name)
-    return name or "?"
-end
-
-local function InterruptCast(frameID, spellID, sourceName)
-    if not spellID then return end
-    MBT:FireEvent("MultiBossTracker_CastEnded", frameID, {
-        sSpellName = "Interrupted - " .. ClassColored(sourceName),
-    })
-end
-
-local function HandleCLEU(args)
-    if not bActive or not MBT.db.profile.bShowNPCCasts then return end
-    local sub = args[2]
-    local sourceGUID = args[4]
-    local sourceNPCID = sourceGUID and select(6, strsplit("-", sourceGUID)) or nil
-
-    if sourceNPCID and tNPCIdToFrames[sourceNPCID] then
-        local frameID = tNPCIdToFrames[sourceNPCID]
-        if sub == "SPELL_CAST_START" then
-            StartCast(frameID, args[12])
-        elseif sub == "SPELL_CAST_FAILED" then
-            EndCast(frameID)
+local function onLog(_, sub, _, source, sourceName, _, _, dest, _, _, _, id, _, _, interrupted)
+    local interrupt = sub == "SPELL_INTERRUPT"
+    if not interrupt and sub ~= "SPELL_CAST_START" and sub ~= "SPELL_CAST_FAILED"
+        and sub ~= "SPELL_CAST_SUCCESS" then return end
+    local guid = interrupt and dest or source
+    local npc = guid and select(6, strsplit("-", guid))
+    if not frames[npc] then return end
+    if sub == "SPELL_CAST_START" then
+        if not id or not MBT:AcceptGUID(npc, guid) then return end
+        local name, icon, ms = spellInfo(id)
+        if not name or not ms or ms <= 0 then return end
+        casts[npc] = {guid=guid, spellID=id}
+        MBT:FireEvent("MultiBossTracker_CastStarted", frames[npc], {
+            sSpellName=name, icon=icon, spellID=id, targetGUID=guid,
+            iDuration=ms/1000, iExpirationTime=GetTime()+ms/1000,
+        })
+    else
+        local active = casts[npc]
+        if not active or active.guid ~= guid then return end
+        if interrupt then
+            if not interrupted or interrupted == active.spellID then
+                finish(npc, "Interrupted - "..(sourceName or "?"))
+            end
+        elseif not id or id == active.spellID then
+            finish(npc, sub == "SPELL_CAST_FAILED" and "Failed" or "")
         end
-    elseif sub == "SPELL_INTERRUPT" then
-        local targetGUID = args[8]
-        local targetNPCID = targetGUID and select(6, strsplit("-", targetGUID)) or nil
-        local frameID = targetNPCID and tNPCIdToFrames[targetNPCID]
-        if frameID then InterruptCast(frameID, args[12], args[5]) end
     end
-end
-
-local function SetNPCIDToFrame(frameID, tSharedZoneData)
-    if not tSharedZoneData then return false end
-    local d = tSharedZoneData[frameID]
-    if not d or not d.sNPCID then return false end
-    if tFrameToNPCIds[frameID] then
-        tNPCIdToFrames[tFrameToNPCIds[frameID]] = nil
-    end
-    tFrameToNPCIds[frameID] = d.sNPCID
-    tNPCIdToFrames[d.sNPCID] = frameID
-    return true
-end
-
-local function SetNPCIDToFrames(tZoneData)
-    for _, fid in ipairs(tFrameList) do SetNPCIDToFrame(fid, tZoneData) end
 end
 
 local frame = CreateFrame("Frame")
 frame:RegisterEvent("COMBAT_LOG_EVENT_UNFILTERED")
-frame:SetScript("OnEvent", function(_, event)
-    if event == "COMBAT_LOG_EVENT_UNFILTERED" then
-        HandleCLEU({ CombatLogGetCurrentEventInfo() })
+frame:SetScript("OnEvent", function()
+    if next(frames) and MBT.db.profile.bShowNPCCasts then onLog(CombatLogGetCurrentEventInfo()) end
+end)
+
+MBT:RegisterMDFEvent("MultiBossTracker_ChangeZone", function(_, _, roster)
+    local old = frames
+    frames = {}
+    for _, fid in ipairs(MBT.FRAME_IDS) do
+        local npc = roster and roster[fid] and roster[fid].sNPCID
+        if npc then frames[npc] = fid end
+    end
+    for npc in pairs(casts) do
+        if frames[npc] ~= old[npc] then casts[npc] = nil end
     end
 end)
 
-MBT:RegisterMDFEvent("MultiBossTracker_ChangeZone", function(_, zone, tZoneData)
-    bActive = tZoneData ~= nil
-    SetNPCIDToFrames(tZoneData)
+MBT:RegisterMDFEvent("MultiBossTracker_GUIDChanged", function(_, npc, old)
+    if old then finish(npc, "") end
+end)
+MBT:RegisterMDFEvent("MultiBossTracker_UnitDied", function(_, npc)
+    finish(npc, "")
 end)

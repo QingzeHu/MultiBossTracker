@@ -31,7 +31,7 @@ tAuraData.tDamageTriggers = {
 tAuraData.tDamageInfos    = {
     ["Shadow Word: Void"] = {
         tRefreshAura = {
-            tRefreshTalent = { iRow = 0, iIndex = 23718 },  -- 坍缩深渊；MoP talent API 取不到，Formatter 默认置 bEnabled=true
+            tRefreshTalent = { iRow = 0, iIndex = 23718 },  -- 坍缩深渊。触发时由派发器核对真实光环。
             tAuras = { "Shadow Word: Pain", "Vampiric Touch" },
         },
     },
